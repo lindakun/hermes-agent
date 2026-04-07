@@ -11,16 +11,20 @@ curl -fsSL https://byterover.dev/install.sh | sh).
 
 Config via environment variables (profile-scoped via each profile's .env):
   BRV_API_KEY   — ByteRover API key (for cloud features, optional for local)
-  BRV_REWRITE_URL — Optional local query rewrite service URL
+  BRV_REWRITE_MCP_COMMAND — Optional local query rewrite MCP command
+  BRV_REWRITE_URL — Optional local query rewrite service URL (legacy fallback)
 
 Working directory: $HERMES_HOME/byterover/ (profile-scoped context tree)
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import math
+import shlex
 import shutil
 import subprocess
 import threading
@@ -146,6 +150,102 @@ def _env_int(name: str, default: int, *, minimum: int = 1, maximum: int = 60_000
     return max(minimum, min(parsed, maximum))
 
 
+def _env_json_list(name: str) -> List[str]:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return []
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        logger.debug("Invalid JSON list for %s", name)
+        return []
+    if not isinstance(parsed, list):
+        logger.debug("Expected JSON list for %s", name)
+        return []
+    return [str(item) for item in parsed if isinstance(item, (str, int, float))]
+
+
+def _env_json_dict(name: str) -> Dict[str, str]:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        return {}
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        logger.debug("Invalid JSON object for %s", name)
+        return {}
+    if not isinstance(parsed, dict):
+        logger.debug("Expected JSON object for %s", name)
+        return {}
+    return {str(key): str(val) for key, val in parsed.items() if val is not None}
+
+
+def _collect_mcp_text_blocks(blocks: Any) -> str:
+    parts: List[str] = []
+    for block in blocks or []:
+        text = getattr(block, "text", None)
+        if isinstance(text, str) and text.strip():
+            parts.append(text)
+    return "\n".join(parts).strip()
+
+
+def _call_rewrite_mcp(command: str, args: List[str], env: Dict[str, str], tool_name: str,
+                      payload: Dict[str, Any], timeout_ms: int) -> Dict[str, Any]:
+    try:
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+    except ImportError:
+        logger.debug("mcp package unavailable for ByteRover rewrite")
+        return {}
+
+    async def _call() -> Dict[str, Any]:
+        server_params = StdioServerParameters(
+            command=command,
+            args=args,
+            env=env or None,
+        )
+        async with stdio_client(server_params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                result = await session.call_tool(tool_name, arguments=payload)
+                if getattr(result, "isError", False):
+                    logger.debug("ByteRover MCP rewrite tool returned an error")
+                    return {}
+                raw_text = _collect_mcp_text_blocks(getattr(result, "content", None))
+                if not raw_text:
+                    return {}
+                try:
+                    decoded = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    logger.debug("ByteRover MCP rewrite tool returned non-JSON text")
+                    return {}
+                return decoded if isinstance(decoded, dict) else {}
+
+    loop = asyncio.new_event_loop()
+    try:
+        asyncio.set_event_loop(loop)
+        return loop.run_until_complete(asyncio.wait_for(_call(), timeout=timeout_ms / 1000.0))
+    except Exception as exc:
+        logger.debug("ByteRover MCP rewrite request failed: %s", exc)
+        return {}
+    finally:
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            pass
+        asyncio.set_event_loop(None)
+        loop.close()
+
+
+def _prefetch_total_timeout_seconds() -> float:
+    return _env_int(
+        "BRV_PREFETCH_TOTAL_TIMEOUT_MS",
+        int(_PREFETCH_TOTAL_TIMEOUT * 1000),
+        minimum=1000,
+        maximum=60000,
+    ) / 1000.0
+
+
 def _dedupe_candidates(values: List[str], *, limit: int) -> List[str]:
     candidates: List[str] = []
     seen = set()
@@ -253,6 +353,12 @@ class ByteRoverMemoryProvider(MemoryProvider):
                 "url": "https://app.byterover.dev",
             },
             {
+                "key": "rewrite_mcp_command",
+                "description": "Optional local query rewrite MCP command for improving ByteRover recall",
+                "secret": False,
+                "env_var": "BRV_REWRITE_MCP_COMMAND",
+            },
+            {
                 "key": "rewrite_url",
                 "description": "Optional local query rewrite service URL for improving ByteRover recall",
                 "secret": False,
@@ -276,29 +382,44 @@ class ByteRoverMemoryProvider(MemoryProvider):
             "important facts, brv_status to check state."
         )
 
-    def _rewrite_query(self, query: str) -> List[str]:
+    def _rewrite_query_via_mcp(self, query: str, *, timeout_ms: int,
+                               max_candidates: int, max_keywords: int) -> List[str]:
+        command = os.environ.get("BRV_REWRITE_MCP_COMMAND", "").strip()
+        if not command:
+            return []
+
+        args = _env_json_list("BRV_REWRITE_MCP_ARGS_JSON")
+        if not args:
+            raw_args = os.environ.get("BRV_REWRITE_MCP_ARGS", "").strip()
+            args = shlex.split(raw_args) if raw_args else []
+
+        env = os.environ.copy()
+        pythonpath = os.environ.get("BRV_REWRITE_MCP_PYTHONPATH", "").strip()
+        if pythonpath:
+            existing = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = (
+                pythonpath if not existing else pythonpath + os.pathsep + existing
+            )
+        env.update(_env_json_dict("BRV_REWRITE_MCP_ENV_JSON"))
+
+        tool_name = os.environ.get("BRV_REWRITE_MCP_TOOL", "rewrite_query").strip() or "rewrite_query"
+        payload = {
+            "query": query.strip()[:_MAX_REWRITE_QUERY_LEN],
+            "language_hint": os.environ.get("BRV_REWRITE_LANGUAGE_HINT", "auto") or "auto",
+            "max_keywords": max_keywords,
+        }
+        decoded = _call_rewrite_mcp(command, args, env, tool_name, payload, timeout_ms)
+        candidates = decoded.get("search_queries") if isinstance(decoded, dict) else None
+        if not isinstance(candidates, list):
+            return []
+        return _dedupe_candidates(candidates, limit=max_candidates)
+
+    def _rewrite_query_via_http(self, query: str, *, timeout_ms: int,
+                                max_candidates: int, max_keywords: int) -> List[str]:
         rewrite_url = os.environ.get("BRV_REWRITE_URL", "").strip()
         if not rewrite_url:
             return []
 
-        timeout_ms = _env_int(
-            "BRV_REWRITE_TIMEOUT_MS",
-            _DEFAULT_REWRITE_TIMEOUT_MS,
-            minimum=100,
-            maximum=10_000,
-        )
-        max_candidates = _env_int(
-            "BRV_REWRITE_MAX_CANDIDATES",
-            _DEFAULT_REWRITE_MAX_CANDIDATES,
-            minimum=1,
-            maximum=10,
-        )
-        max_keywords = _env_int(
-            "BRV_REWRITE_MAX_KEYWORDS",
-            _DEFAULT_REWRITE_MAX_KEYWORDS,
-            minimum=1,
-            maximum=32,
-        )
         payload = json.dumps(
             {
                 "query": query.strip()[:_MAX_REWRITE_QUERY_LEN],
@@ -331,15 +452,50 @@ class ByteRoverMemoryProvider(MemoryProvider):
             return []
         return _dedupe_candidates(candidates, limit=max_candidates)
 
-    def _query_candidates(self, candidates: List[str]) -> str:
-        start = time.monotonic()
+    def _rewrite_query(self, query: str) -> List[str]:
+        timeout_ms = _env_int(
+            "BRV_REWRITE_TIMEOUT_MS",
+            _DEFAULT_REWRITE_TIMEOUT_MS,
+            minimum=100,
+            maximum=10_000,
+        )
+        max_candidates = _env_int(
+            "BRV_REWRITE_MAX_CANDIDATES",
+            _DEFAULT_REWRITE_MAX_CANDIDATES,
+            minimum=1,
+            maximum=10,
+        )
+        max_keywords = _env_int(
+            "BRV_REWRITE_MAX_KEYWORDS",
+            _DEFAULT_REWRITE_MAX_KEYWORDS,
+            minimum=1,
+            maximum=32,
+        )
+
+        candidates = self._rewrite_query_via_mcp(
+            query,
+            timeout_ms=timeout_ms,
+            max_candidates=max_candidates,
+            max_keywords=max_keywords,
+        )
+        if candidates:
+            return candidates
+        return self._rewrite_query_via_http(
+            query,
+            timeout_ms=timeout_ms,
+            max_candidates=max_candidates,
+            max_keywords=max_keywords,
+        )
+
+    def _query_candidates(self, candidates: List[str], *, started_at: Optional[float] = None) -> str:
+        start = started_at if started_at is not None else time.monotonic()
         limit = max(1, len(candidates))
         for candidate in _dedupe_candidates(candidates, limit=limit):
-            remaining = _PREFETCH_TOTAL_TIMEOUT - (time.monotonic() - start)
+            remaining = _prefetch_total_timeout_seconds() - (time.monotonic() - start)
             if remaining <= 0:
                 logger.debug("ByteRover prefetch budget exhausted before querying %r", candidate)
                 break
-            timeout = max(1, min(_QUERY_TIMEOUT, int(remaining)))
+            timeout = max(1, min(_QUERY_TIMEOUT, math.ceil(remaining)))
             result = _run_brv(
                 ["query", "--", candidate[:_MAX_REWRITE_QUERY_LEN]],
                 timeout=timeout,
@@ -358,10 +514,11 @@ class ByteRoverMemoryProvider(MemoryProvider):
         """
         if not query or len(query.strip()) < _MIN_QUERY_LEN:
             return ""
+        start = time.monotonic()
         original_query = query.strip()
         candidates = self._rewrite_query(original_query)
         candidates.append(original_query)
-        return self._query_candidates(candidates)
+        return self._query_candidates(candidates, started_at=start)
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         """No-op: prefetch() now runs synchronously at turn start."""

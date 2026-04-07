@@ -26,16 +26,16 @@ def _make_provider(tmp_path, monkeypatch):
     return provider
 
 
-def test_prefetch_uses_rewrite_candidates_before_original_query(monkeypatch, tmp_path):
+def test_prefetch_uses_mcp_rewrite_candidates_before_original_query(monkeypatch, tmp_path):
     provider = _make_provider(tmp_path, monkeypatch)
-    monkeypatch.setenv("BRV_REWRITE_URL", "http://127.0.0.1:8787/rewrite")
+    monkeypatch.setenv("BRV_REWRITE_MCP_COMMAND", "/usr/bin/env")
 
     monkeypatch.setattr(
-        byterover_module.urllib.request,
-        "urlopen",
-        lambda request, timeout: FakeHTTPResponse(
-            {"search_queries": ["喜欢 水果 偏好", "李子 酸 水果 喜欢"]}
-        ),
+        byterover_module,
+        "_call_rewrite_mcp",
+        lambda command, args, env, tool_name, payload, timeout_ms: {
+            "search_queries": ["喜欢 水果 偏好", "李子 酸 水果 喜欢"]
+        },
     )
 
     calls = []
@@ -60,8 +60,44 @@ def test_prefetch_uses_rewrite_candidates_before_original_query(monkeypatch, tmp
     ]
 
 
+def test_prefetch_falls_back_to_http_when_mcp_returns_no_candidates(monkeypatch, tmp_path):
+    provider = _make_provider(tmp_path, monkeypatch)
+    monkeypatch.setenv("BRV_REWRITE_MCP_COMMAND", "/usr/bin/env")
+    monkeypatch.setenv("BRV_REWRITE_URL", "http://127.0.0.1:8787/rewrite")
+
+    monkeypatch.setattr(
+        byterover_module,
+        "_call_rewrite_mcp",
+        lambda command, args, env, tool_name, payload, timeout_ms: {},
+    )
+    monkeypatch.setattr(
+        byterover_module.urllib.request,
+        "urlopen",
+        lambda request, timeout: FakeHTTPResponse(
+            {"search_queries": ["Python GitHub 开源项目 不重复造轮子"]}
+        ),
+    )
+
+    calls = []
+
+    def fake_run(args, timeout=byterover_module._QUERY_TIMEOUT, cwd=None):
+        calls.append(args)
+        query = args[-1]
+        if query == "Python GitHub 开源项目 不重复造轮子":
+            return {"success": True, "output": "User prefers Python and GitHub OSS."}
+        return {"success": True, "output": "Original query should not run"}
+
+    monkeypatch.setattr(byterover_module, "_run_brv", fake_run)
+
+    result = provider.prefetch("我写程序时有什么偏好？")
+
+    assert "Python and GitHub OSS" in result
+    assert calls == [["query", "--", "Python GitHub 开源项目 不重复造轮子"]]
+
+
 def test_prefetch_falls_back_to_original_query_when_rewrite_unavailable(monkeypatch, tmp_path):
     provider = _make_provider(tmp_path, monkeypatch)
+    monkeypatch.delenv("BRV_REWRITE_MCP_COMMAND", raising=False)
     monkeypatch.delenv("BRV_REWRITE_URL", raising=False)
 
     calls = []
@@ -78,7 +114,7 @@ def test_prefetch_falls_back_to_original_query_when_rewrite_unavailable(monkeypa
     assert calls == [["query", "--", "我写程序时有什么偏好？"]]
 
 
-def test_prefetch_falls_back_to_original_query_when_rewrite_errors(monkeypatch, tmp_path):
+def test_prefetch_falls_back_to_original_query_when_http_rewrite_errors(monkeypatch, tmp_path):
     provider = _make_provider(tmp_path, monkeypatch)
     monkeypatch.setenv("BRV_REWRITE_URL", "http://127.0.0.1:8787/rewrite")
 
@@ -133,7 +169,7 @@ def test_prefetch_uses_original_query_when_all_candidates_miss(monkeypatch, tmp_
     ]
 
 
-def test_prefetch_ignores_invalid_rewrite_payload(monkeypatch, tmp_path):
+def test_prefetch_ignores_invalid_http_rewrite_payload(monkeypatch, tmp_path):
     provider = _make_provider(tmp_path, monkeypatch)
     monkeypatch.setenv("BRV_REWRITE_URL", "http://127.0.0.1:8787/rewrite")
 
